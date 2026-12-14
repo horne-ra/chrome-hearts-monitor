@@ -822,7 +822,7 @@ class TierPollingTests(unittest.TestCase):
         health_send.assert_called_once()
         self.assertIn('recovered', health_send.call_args.args[0])
 
-    def test_discovered_categories_and_child_sitemaps_wait_for_cold_slots(self):
+    def test_discoveries_are_queued_without_recursive_fetches(self):
         with patch.object(monitor.time, 'monotonic', return_value=0):
             schedule = monitor.TierSchedule()
             session = monitor.requests.Session()
@@ -830,7 +830,7 @@ class TierPollingTests(unittest.TestCase):
                     html='<a href="/brand-new">New</a>')) as get:
                 monitor.scheduled_crawl(session, schedule, '/eyewear')
             get.assert_called_once()
-            self.assertGreater(schedule.due['/brand-new'], 0)
+            self.assertEqual(schedule.due['/brand-new'], 0)
             index = ('<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
                      '<sitemap><loc>https://www.chromehearts.com/sitemap_0.xml</loc></sitemap></sitemapindex>')
             with patch.object(session, 'get', return_value=response(html=index)) as get:
@@ -838,6 +838,57 @@ class TierPollingTests(unittest.TestCase):
             get.assert_called_once()
             self.assertIn('/sitemap_0.xml', schedule.xml)
             self.assertGreater(schedule.due['/sitemap_0.xml'], 0)
+
+    def test_first_discovered_category_alerts_immediately_and_followups_are_paced(self):
+        set_path = '/silichrome/silichrome-cross-pendant-and-bs-fleur-pendant/175364_216257.html'
+        set_html = (
+            '<span class="product-metadata d-none" data-pid="175364RA7XXX445" '
+            'data-name="CH CROSS PENDANT"></span>'
+            '<span class="product-metadata d-none" data-pid="216257RA7XXX445" '
+            'data-name="BS FLEUR PENDANT"></span>'
+        )
+        found_set = False
+
+        def responder(url, _):
+            nonlocal found_set
+            path = url.removeprefix(monitor.BASE)
+            if path == '/':
+                return response(html='<a href="/silichrome">Silichrome</a>'
+                                     '<a href="/other">Other</a>', url=url)
+            if path == '/silichrome' and not found_set:
+                return response(302, html='', headers={'Location': set_path}, url=url)
+            if path == set_path:
+                found_set = True
+                return response(html=set_html, url=url)
+            if path == '/sitemap_index.xml':
+                return response(html='<sitemapindex/>', url=url)
+            return response(html='', url=url)
+
+        sent, history, _, notify, _ = self.run_loop(responder, duration=750, dry_run=False)
+        self.assertEqual([at for at, url in sent if url == monitor.BASE + '/silichrome'],
+                         [100, 700])
+        self.assertIn((100, monitor.BASE + set_path), sent)
+        self.assertEqual([at for at, url in sent if url == monitor.BASE + '/other'], [300])
+        self.assertIn((300, monitor.BASE + '/socks'), sent)
+        self.assertIn((500, monitor.BASE + '/sitemap_index.xml'), sent)
+        notify.assert_called_once()
+        pids = {product.pid for product in notify.call_args.args[0]}
+        self.assertEqual(pids, {'175364RA7XXX445', '216257RA7XXX445'})
+        self.assertTrue(pids <= json.loads(history).keys())
+
+    def test_blocked_first_poll_pauses_other_discovered_categories(self):
+        def responder(url, count):
+            if url == monitor.BASE + '/':
+                return response(html='<a href="/first">First</a><a href="/second">Second</a>',
+                                url=url)
+            if url == monitor.BASE + '/first':
+                return response(429, html='', headers={'Retry-After': '900'}, url=url)
+            return self.healthy(url, count)
+
+        sent, _, _, _, _ = self.run_loop(responder, duration=1001)
+        first_poll = sent.index((100, monitor.BASE + '/first'))
+        self.assertEqual(sent[first_poll + 1:first_poll + 3],
+                         [(1000, monitor.BASE + '/hat'), (1000, monitor.BASE + '/second')])
 
     def test_resume_spreads_overdue_cold_pages_instead_of_catching_up(self):
         with patch.object(monitor.time, 'monotonic', return_value=0):

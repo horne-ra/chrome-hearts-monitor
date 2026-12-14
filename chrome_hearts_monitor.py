@@ -364,26 +364,46 @@ class TierSchedule:
                     for i, path in enumerate(self.hot)}
         self.due.update({path: now + (i + 0.5) * COLD_SECONDS / len(cold)
                          for i, path in enumerate(cold)})
+        self.first_category_polls: set[str] = set()
+        # A large set of discoveries should not shorten the gap between first polls.
+        self.first_category_gap = COLD_SECONDS / len(cold)
+        self.next_first_category_poll = now
         self.completed: set[str] = set()
         self.had_products = False
 
     def add(self, path: str, *, xml: bool = False) -> None:
         if xml:
             self.xml.add(path)
-        if path not in self.due:
+        if path in self.due:
+            return
+        now = time.monotonic()
+        if xml:
             cold = [p for p in self.due if p not in self.hot]
             gap = COLD_SECONDS / (len(cold) + 1)
-            self.due[path] = max(time.monotonic(), *(self.due[p] for p in cold)) + gap
-            log(f"scheduled discovered {'sitemap' if xml else 'category'}: {path}")
+            self.due[path] = max(now, *(self.due[p] for p in cold)) + gap
+        else:
+            self.first_category_polls.add(path)
+            self.due[path] = now
+        log(f"scheduled discovered {'sitemap' if xml else 'category'}: {path}")
 
     def next(self) -> tuple[str, float]:
+        def deadline(path: str) -> float:
+            due = self.due[path]
+            if path in self.first_category_polls:
+                due = max(due, self.next_first_category_poll)
+            return due
+
         # After cooldown an overdue cold page must run even if the first hot
         # page fails every time. Equal deadlines therefore favor cold pages.
-        path = min(self.due, key=lambda p: (self.due[p], p in self.hot))
-        return path, self.due[path]
+        path = min(self.due, key=lambda p: (deadline(p), p in self.hot))
+        return path, deadline(path)
 
     def advance(self, path: str) -> None:
-        self.due[path] = time.monotonic() + (HOT_SECONDS if path in self.hot else COLD_SECONDS)
+        now = time.monotonic()
+        self.due[path] = now + (HOT_SECONDS if path in self.hot else COLD_SECONDS)
+        if path in self.first_category_polls:
+            self.first_category_polls.remove(path)
+            self.next_first_category_poll = now + self.first_category_gap
 
     def reset_coverage(self) -> None:
         self.completed.clear()
@@ -414,7 +434,7 @@ class TierSchedule:
 
 
 def scheduled_crawl(session: requests.Session, schedule: TierSchedule, path: str) -> CrawlResult:
-    """Fetch one scheduled page; discovery queues future cold polls only."""
+    """Fetch one scheduled page and queue discoveries for the scheduler."""
     try:
         response = fetch(session, BASE + path)
     except FetchPaused as exc:

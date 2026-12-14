@@ -34,8 +34,10 @@ The worker runs forever with two polling tiers:
    60 seconds by default. Their first polls are staggered across that minute.
 2. All categories outside the configured hot list, the homepage and sitemap
    documents each poll every 600 seconds. Cold polls are spread across the interval.
-   Newly discovered categories and child sitemaps join future cold slots; they are
-   never fetched recursively in a burst. Cold deadlines survive cooldowns;
+   The first newly discovered category can be checked as soon as the request
+   pacing allows. Additional first checks are spaced by one cold polling slot,
+   and each category then joins the normal cold cadence. Child sitemaps still
+   join future cold slots. Cold deadlines survive cooldowns;
    overdue pages resume oldest first with cold-tier spacing. The oldest overdue
    cold page runs before a hot page with an equal deadline, so repeated hot-page
    failures cannot keep postponing every cold poll once normal polling resumes.
